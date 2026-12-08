@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Cápsula em Pânico — ECS no navegador</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; }
+  canvas#gl { display: block; }
+  #hud {
+    position: fixed; top: 8px; left: 8px; padding: 6px 10px;
+    font: 12px/1.5 ui-monospace, Consolas, monospace; color: #e6e6e6;
+    background: rgba(0,0,0,.6); border-radius: 6px; pointer-events: none; white-space: pre;
+  }
+  #minimap {
+    position: fixed; right: 8px; bottom: 8px;
+    background: rgba(0,0,0,.6); border-radius: 6px; pointer-events: none;
+  }
+  #overlay {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    padding: 14px 18px; min-width: 300px; display: none;
+    font: 14px/1.6 ui-monospace, Consolas, monospace; color: #eee; white-space: pre-line;
+    background: rgba(0,0,0,.85); border: 1px solid #3d4a5a; border-radius: 8px;
+  }
+  #overlay b { color: #ffd23c; }
+  #overlay button {
+    display: block; width: 100%; margin-top: 6px; padding: 6px 10px; text-align: left;
+    font: inherit; color: #eee; background: #1d2630; border: 1px solid #3d7bff; border-radius: 6px; cursor: pointer;
+  }
+  #overlay button:hover { background: #24324a; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "bitecs": "https://cdn.jsdelivr.net/npm/bitecs@0.3.40/+esm"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">carregando…</div>
+<canvas id="minimap"></canvas>
+<div id="overlay"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import {
+  createWorld, addEntity, addComponent, removeEntity, hasComponent, defineComponent, defineQuery, Types,
+} from 'bitecs';
+
+// ============================================================================
+// CONSTANTES — ajuste aqui. Unidade de distância = 1 px. O mundo não tem borda; a câmera segue o herói.
+// ============================================================================
+const PLAYER_R = 18, PLAYER_SPEED = 230, PLAYER_HP = 100, MAGNET = 110;
+
+/** Inimigos: liberados conforme o tempo (`from`, em segundos). */
+const ENEMY_KINDS = [
+  { name: 'bug',      r: 14, hp: 10, speed: 75,  dmg: 12, xp: 1, color: 0xff3d6e, from: 0 },
+  { name: 'corredor', r: 10, hp: 5,  speed: 150, dmg: 8,  xp: 1, color: 0xffa23d, from: 40 },
+  { name: 'tanque',   r: 28, hp: 90, speed: 42,  dmg: 30, xp: 8, color: 0xb04dff, from: 90 },
+  { name: 'divisor',  r: 18, hp: 30, speed: 65,  dmg: 15, xp: 3, color: 0x3ccf5a, from: 120 }, // vira 2 bugs
+];
+const SPLITTER = 3;
+const SPAWN_RATE = (t) => 0.8 + t / 25;   // inimigos por segundo
+const HP_SCALE   = (t) => 1 + t / 120;    // vida extra com o tempo
+const SPAWN_DIST = [650, 850];            // nascem a esta distância do herói
+const MAX_ENEMIES = 700, MAX_BULLETS = 500, MAX_GEMS = 1000, MAX_PARTICLES = 800;
+
+const BULLET_R = 7, BULLET_SPEED = 600, BULLET_LIFE = 1.6, GUN_RANGE = 650;
+const GEM_R = 7, BLADE_LEN = 26;
+const CHEST_EVERY = 40;                   // s entre baús (upgrade grátis)
+const CHEST_DIST = [500, 1000];           // baú nasce a esta distância do herói
+const XP_NEED = (lvl) => 4 + lvl * 4;
+const BEST_KEY = 'capsula-em-panico-best';
+
+const CHUNK = 500;                         // tamanho de cada pedaço do cenário
+const TILT = 0.8, CAM_DIST = 900;          // câmera inclinada (rad a partir da vertical): mostra a altura das coisas
+const ZOOM = 1.6;                          // aproximação da câmera (mais detalhe, menos mundo na tela)
+const ASCII_CELL = 4, ASCII_RAMP = ' .:-=+*#%@';
+
+// ============================================================================
+// UPGRADES: cada um muda ou ADICIONA componentes ao herói — a graça do ECS:
+// uma arma nova é só um componente novo, e o sistema dela passa a agir.
+// ============================================================================
+const UPGRADES = {
+  dano:     { label: 'Tiro: +30% de dano',            apply: () => { Gun.dmg[P] *= 1.3; } },
+  cadencia: { label: 'Tiro: +25% de cadência',        apply: () => { Gun.rate[P] *= 1.25; } },
+  multi:    { label: 'Tiro: +1 projétil',             apply: () => { Gun.count[P] += 1; } },
+  perfura:  { label: 'Tiro: atravessa +1 inimigo',    apply: () => { Gun.pierce[P] += 1; } },
+  orbita:   { label: 'Lâmina orbitando: +1',          apply: () => {
+    if (!hasComponent(world, Orbit, P)) { addComponent(world, Orbit, P); Orbit.dmg[P] = 8; Orbit.radius[P] = 70; Orbit.count[P] = 0; }
+    Orbit.count[P]++;
+    while (bladeQ(world).length < Orbit.count[P]) make(Position, Blade);
+  } },
+  nova:     { label: 'Pulso em área (novo/mais forte)', apply: () => {
+    if (!hasComponent(world, Nova, P)) { addComponent(world, Nova, P); Nova.rate[P] = 0.35; Nova.dmg[P] = 15; Nova.radius[P] = 140; Nova.timer[P] = 0; }
+    else { Nova.rate[P] *= 1.25; Nova.dmg[P] += 8; Nova.radius[P] += 20; }
+  } },
+  veloc:    { label: '+12% de velocidade',            apply: () => { Player.speed[P] *= 1.12; } },
+  ima:      { label: '+40% de alcance do ímã',        apply: () => { Player.magnet[P] *= 1.4; } },
+  vida:     { label: '+20 de vida máx. e cura total', apply: () => { Health.max[P] += 20; Health.hp[P] = Health.max[P]; } },
+};
+
+// ============================================================================
+// COMPONENTES / QUERIES
+// ============================================================================
+const Position = defineComponent({ x: Types.f32, y: Types.f32 });
+const Velocity = defineComponent({ x: Types.f32, y: Types.f32 });
+const Radius   = defineComponent({ r: Types.f32 });
+const Health   = defineComponent({ hp: Types.f32, max: Types.f32 });
+const Player   = defineComponent({ speed: Types.f32, magnet: Types.f32 });
+const Enemy    = defineComponent({ kind: Types.ui8, dmg: Types.f32, speed: Types.f32, hurt: Types.f32, flash: Types.f32 });
+const Splits   = defineComponent();                                         // tag: ao morrer vira 2 bugs
+const Bullet   = defineComponent({ dmg: Types.f32, pierce: Types.ui8, life: Types.f32, last: Types.i32 });
+const Gem      = defineComponent({ xp: Types.ui16 });
+const Blade    = defineComponent({ a: Types.f32 });
+const Ring     = defineComponent({ r: Types.f32, max: Types.f32 });
+const Particle = defineComponent({ life: Types.f32, max: Types.f32, color: Types.ui32 }); // só visual
+// armas (no herói)
+const Gun   = defineComponent({ rate: Types.f32, timer: Types.f32, dmg: Types.f32, count: Types.ui8, pierce: Types.ui8 });
+const Orbit = defineComponent({ count: Types.ui8, dmg: Types.f32, radius: Types.f32, angle: Types.f32 });
+const Nova  = defineComponent({ rate: Types.f32, timer: Types.f32, dmg: Types.f32, radius: Types.f32 });
+
+const enemyQ  = defineQuery([Position, Velocity, Enemy, Health]);
+const bulletQ = defineQuery([Position, Velocity, Bullet]);
+const gemQ    = defineQuery([Position, Velocity, Gem]);
+const bladeQ  = defineQuery([Position, Blade]);
+const ringQ   = defineQuery([Position, Ring]);
+const moverQ  = defineQuery([Position, Velocity]);
+const particleQ = defineQuery([Position, Velocity, Particle]);
+
+// ============================================================================
+// MUNDO + ESTADO DA PARTIDA
+// ============================================================================
+let world, P;
+const game = {};
+let best = Number(localStorage.getItem(BEST_KEY)) || 0; // recorde, em segundos
+function make(...comps) {
+  const e = addEntity(world);
+  for (const c of comps) addComponent(world, c, e);
+  return e;
+}
+function newGame(x, y) {
+  world = createWorld();
+  P = make(Position, Radius, Health, Player, Gun);
+  Position.x[P] = x; Position.y[P] = y; Radius.r[P] = PLAYER_R;
+  Health.hp[P] = Health.max[P] = PLAYER_HP;
+  Player.speed[P] = PLAYER_SPEED; Player.magnet[P] = MAGNET;
+  Gun.rate[P] = 1.6; Gun.timer[P] = 0; Gun.dmg[P] = 6; Gun.count[P] = 1; Gun.pierce[P] = 0;
+  Object.assign(game, {
+    t: 0, kills: 0, level: 1, xp: 0, pending: 0, choices: null,
+    chest: null, chestTimer: CHEST_EVERY, spawnAcc: 0, started: false, over: false,
+  });
+}
+function spawnEnemy(k, x, y) {
+  const K = ENEMY_KINDS[k], e = make(Position, Velocity, Radius, Health, Enemy);
+  Position.x[e] = x; Position.y[e] = y; Radius.r[e] = K.r;
+  Health.hp[e] = Health.max[e] = K.hp * HP_SCALE(game.t);
+  Enemy.kind[e] = k; Enemy.dmg[e] = K.dmg; Enemy.speed[e] = K.speed; Enemy.hurt[e] = 0; Enemy.flash[e] = 0;
+  if (k === SPLITTER) addComponent(world, Splits, e);
+}
+function spawnGem(x, y, xp) {
+  if (gemQ(world).length >= MAX_GEMS) return addXp(xp); // chão lotado: vai direto
+  const g = make(Position, Velocity, Gem);
+  Position.x[g] = x; Position.y[g] = y; Velocity.x[g] = Velocity.y[g] = 0; Gem.xp[g] = xp;
+}
+function addXp(n) {
+  game.xp += n;
+  while (game.xp >= XP_NEED(game.level)) { game.xp -= XP_NEED(game.level); game.level++; game.pending++; ring(260); }
+  if (game.pending && !game.choices) game.choices = rollChoices();
+}
+/** Onda que se expande a partir do herói (pulso e subida de nível). */
+function ring(max) {
+  const r = make(Position, Ring);
+  Position.x[r] = Position.x[P]; Position.y[r] = Position.y[P]; Ring.r[r] = 10; Ring.max[r] = max;
+}
+/** Estilhaços: partículas que voam, desaceleram e somem. */
+function burst(x, y, color, n, speed = 220) {
+  for (let i = 0; i < n && particleQ(world).length < MAX_PARTICLES; i++) {
+    const p = make(Position, Velocity, Particle), a = Math.random() * Math.PI * 2, v = speed * (0.4 + Math.random() * 0.6);
+    Position.x[p] = x; Position.y[p] = y; Velocity.x[p] = Math.cos(a) * v; Velocity.y[p] = Math.sin(a) * v;
+    Particle.life[p] = Particle.max[p] = 0.35 + Math.random() * 0.35; Particle.color[p] = color;
+  }
+}
+function rollChoices() {
+  const ids = Object.keys(UPGRADES);
+  for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+  return ids.slice(0, 3);
+}
+function pick(i) {
+  const id = game.choices?.[i];
+  if (!id) return;
+  UPGRADES[id].apply();
+  game.pending--;
+  game.choices = game.pending ? rollChoices() : null;
+}
+
+// ============================================================================
+// TELA = ÁREA VISÍVEL. A câmera segue o herói; ele só acerta o que aparece na tela.
+// ============================================================================
+let screenRect = { x: 0, y: 0, w: 0, h: 0 }; // retângulo do mundo que a câmera mostra
+const visible = (x, y) =>
+  x >= screenRect.x && x <= screenRect.x + screenRect.w && y >= screenRect.y && y <= screenRect.y + screenRect.h;
+
+/** Grade espacial dos inimigos: vizinhos em 3×3 células (cobre o maior alcance de contato). */
+const CELL = 64, grid = new Map(), near = [];
+const gkey = (cx, cy) => (cx + 2048) + (cy + 2048) * 4096;
+function buildGrid() {
+  grid.clear();
+  for (const e of enemyQ(world)) {
+    const k = gkey(Math.floor(Position.x[e] / CELL), Math.floor(Position.y[e] / CELL));
+    let cell = grid.get(k);
+    if (!cell) grid.set(k, cell = []);
+    cell.push(e);
+  }
+}
+function nearby(x, y) { // array reaproveitado: não chamar aninhado
+  near.length = 0;
+  const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
+  for (let j = cy - 1; j <= cy + 1; j++) for (let i = cx - 1; i <= cx + 1; i++) {
+    const cell = grid.get(gkey(i, j));
+    if (cell) for (const e of cell) near.push(e);
+  }
+  return near;
+}
+const dist = (a, b) => Math.hypot(Position.x[a] - Position.x[b], Position.y[a] - Position.y[b]);
+
+// ============================================================================
+// MUNDO PROCEDURAL: o mapa é dividido em pedaços de CHUNK px. Cada pedaço é sorteado
+// a partir da própria posição (mata, ruína ou cemitério), então o mesmo lugar sempre
+// tem as mesmas coisas e nada precisa ficar guardado. Troncos, colunas, muros e
+// túmulos têm colisão; grama e arbustos não.
+// ============================================================================
+/** Sorteio determinístico por pedaço (mulberry32). */
+function chunkRng(cx, cy) {
+  let a = (Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ 0x9e3779b9) >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function chunkProps(cx, cy, put) {
+  const rnd = chunkRng(cx, cy), ox = cx * CHUNK, oy = cy * CHUNK;
+  const rx = () => ox + 40 + rnd() * (CHUNK - 80), ry = () => oy + 40 + rnd() * (CHUNK - 80);
+  for (let i = 0; i < 16; i++) put('grass', rx(), ry(), (rnd() - 0.5) * 0.3, 0.8 + rnd() * 0.6);
+  const type = rnd(), x0 = ox + 100 + rnd() * 160, y0 = oy + 100 + rnd() * 160;
+  if (type < 0.12) {                       // cemitério: fileiras de túmulos e cruzes, com uma árvore seca
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) {
+      if (rnd() < 0.15) continue;          // cova vazia
+      put(rnd() < 0.6 ? 'tomb' : 'cross', x0 + c * 45 + (rnd() - 0.5) * 8, y0 + r * 55, (rnd() - 0.5) * 0.25, 0.9 + rnd() * 0.2);
+    }
+    put('deadTree', x0 - 50, y0 + 40, 0, 1.1);
+  } else if (type < 0.24) {                // ruína: colunas em fileira, algumas quebradas, e restos de muro
+    for (let c = 0; c < 4; c++) put(rnd() < 0.45 ? 'brokenColumn' : 'column', x0 + c * 50, y0, 0, 1);
+    put('wall', x0 + 70, y0 + 110, 0, 1);
+    if (rnd() < 0.6) put('wall', x0 - 20, y0 + 150, 0, 0.8);
+    if (rnd() < 0.5) put('brokenColumn', x0 + 180, y0 + 90, 0, 1);
+  } else {                                 // mata: árvores, arbustos e de vez em quando uma árvore seca
+    const trees = Math.floor(rnd() * 4);
+    for (let i = 0; i < trees; i++) put(rnd() < 0.35 ? 'pine' : `tree${Math.floor(rnd() * 3)}`, rx(), ry(), rnd() * Math.PI * 2, 0.85 + rnd() * 0.35);
+    const bushes = 1 + Math.floor(rnd() * 4);
+    for (let i = 0; i < bushes; i++) put('bush', rx(), ry(), 0, 0.8 + rnd() * 0.5);
+    if (rnd() < 0.15) put('deadTree', rx(), ry(), 0, 1);
+  }
+}
+/** Colisão: círculos [dx, dy, r] em volta da base de cada objeto (escalam junto). Grama e arbusto não colidem. */
+const COLLIDERS = {
+  tree0: [[0, 0, 8]], tree1: [[0, 0, 8]], tree2: [[0, 0, 8]], pine: [[0, 0, 7]], deadTree: [[0, 0, 6]],
+  column: [[0, 0, 13]], brokenColumn: [[0, 0, 13]], tomb: [[0, 0, 11]], cross: [[0, 0, 7]],
+  wall: [[-27, 0, 9], [-9, 0, 9], [9, 0, 9], [27, 0, 9]],
+};
+const colliderCache = new Map(); // "cx,cy" → [x, y, r, x, y, r, ...]
+function chunkColliders(cx, cy) {
+  const key = `${cx},${cy}`;
+  let list = colliderCache.get(key);
+  if (!list) {
+    if (colliderCache.size > 500) colliderCache.clear(); // ponytail: limpa tudo de uma vez; o que está perto é recalculado na hora
+    list = [];
+    chunkProps(cx, cy, (name, x, y, a, s) => { for (const [dx, dy, r] of COLLIDERS[name] ?? []) list.push(x + dx * s, y + dy * s, r * s); });
+    colliderCache.set(key, list);
+  }
+  return list;
+}
+
+
+// ============================================================================
+// SISTEMAS: funções que percorrem queries a cada frame. A ordem importa (ver o loop).
+// ============================================================================
+function playerSystem(dt, dir) {
+  Position.x[P] += dir.x * Player.speed[P] * dt;
+  Position.y[P] += dir.y * Player.speed[P] * dt;
+}
+
+function spawnSystem(dt) {
+  game.spawnAcc += dt * SPAWN_RATE(game.t);
+  const pool = ENEMY_KINDS.map((k, i) => i).filter((i) => ENEMY_KINDS[i].from <= game.t);
+  while (game.spawnAcc >= 1) {
+    game.spawnAcc--;
+    if (enemyQ(world).length >= MAX_ENEMIES) continue;
+    const k = pool[Math.floor(Math.random() ** 1.6 * pool.length)]; // os mais antigos são mais comuns
+    const a = Math.random() * Math.PI * 2, d = SPAWN_DIST[0] + Math.random() * (SPAWN_DIST[1] - SPAWN_DIST[0]);
+    spawnEnemy(k, Position.x[P] + Math.cos(a) * d, Position.y[P] + Math.sin(a) * d);
+  }
+}
+
+function seekSystem(dt) {
+  for (const e of enemyQ(world)) {
+    const dx = Position.x[P] - Position.x[e], dy = Position.y[P] - Position.y[e], d = Math.hypot(dx, dy) || 1;
+    Velocity.x[e] = dx / d * Enemy.speed[e];
+    Velocity.y[e] = dy / d * Enemy.speed[e];
+    Enemy.hurt[e] -= dt;
+    Enemy.flash[e] -= dt;
+  }
+}
+
+function moveSystem(dt) {
+  for (const e of moverQ(world)) { Position.x[e] += Velocity.x[e] * dt; Position.y[e] += Velocity.y[e] * dt; }
+}
+
+/** Inimigos não se sobrepõem: empurra pares que se tocam. */
+function separationSystem() {
+  for (const e of enemyQ(world)) {
+    for (const o of nearby(Position.x[e], Position.y[e])) {
+      if (o <= e) continue;
+      const dx = Position.x[o] - Position.x[e], dy = Position.y[o] - Position.y[e];
+      const d = Math.hypot(dx, dy) || 0.01, min = Radius.r[e] + Radius.r[o];
+      if (d >= min) continue;
+      const k = (min - d) * 0.25 / d;
+      Position.x[e] -= dx * k; Position.y[e] -= dy * k;
+      Position.x[o] += dx * k; Position.y[o] += dy * k;
+    }
+  }
+}
+
+/** Cenário sólido: empurra para fora dos círculos de colisão. Inimigo encostado escorrega pelo lado
+ *  que fica mais perto do herói, para contornar troncos e muros em vez de travar. */
+function pushOutOfScenery(e, rad, slide) {
+  const R = rad + 50;
+  for (let cy = Math.floor((Position.y[e] - R) / CHUNK); cy <= Math.floor((Position.y[e] + R) / CHUNK); cy++) {
+    for (let cx = Math.floor((Position.x[e] - R) / CHUNK); cx <= Math.floor((Position.x[e] + R) / CHUNK); cx++) {
+      const l = chunkColliders(cx, cy);
+      for (let i = 0; i < l.length; i += 3) {
+        const dx = Position.x[e] - l[i], dy = Position.y[e] - l[i + 1], min = rad + l[i + 2], d2 = dx * dx + dy * dy;
+        if (d2 >= min * min) continue;
+        const d = Math.sqrt(d2) || 0.01, nx = dx / d, ny = dy / d;
+        Position.x[e] = l[i] + nx * min; Position.y[e] = l[i + 1] + ny * min;
+        if (slide) {
+          const side = Math.sign(-ny * (Position.x[P] - Position.x[e]) + nx * (Position.y[P] - Position.y[e])) || 1;
+          Position.x[e] += -ny * side * slide; Position.y[e] += nx * side * slide;
+        }
+      }
+    }
+  }
+}
+function sceneryCollisionSystem(dt) {
+  pushOutOfScenery(P, PLAYER_R, 0);
+  for (const e of enemyQ(world)) pushOutOfScenery(e, Radius.r[e], Enemy.speed[e] * dt * 0.8);
+}
+
+/** Tiro automático no inimigo visível mais perto. */
+function gunSystem(dt) {
+  Gun.timer[P] += dt;
+  if (Gun.timer[P] < 1 / Gun.rate[P] || bulletQ(world).length >= MAX_BULLETS) return;
+  let target = -1, best = GUN_RANGE;
+  for (const e of enemyQ(world)) {
+    if (!visible(Position.x[e], Position.y[e])) continue;
+    const d = dist(e, P);
+    if (d < best) { best = d; target = e; }
+  }
+  if (target < 0) return;
+  Gun.timer[P] = 0;
+  const base = Math.atan2(Position.y[target] - Position.y[P], Position.x[target] - Position.x[P]);
+  const n = Gun.count[P];
+  for (let i = 0; i < n; i++) {
+    const a = base + (i - (n - 1) / 2) * 0.18, b = make(Position, Velocity, Bullet);
+    Position.x[b] = Position.x[P]; Position.y[b] = Position.y[P];
+    Velocity.x[b] = Math.cos(a) * BULLET_SPEED; Velocity.y[b] = Math.sin(a) * BULLET_SPEED;
+    Bullet.dmg[b] = Gun.dmg[P]; Bullet.pierce[b] = Gun.pierce[P]; Bullet.life[b] = BULLET_LIFE; Bullet.last[b] = -1;
+  }
+}
+
+/** Projétil some ao sair da tela: fora dela nada é atingido. */
+function bulletSystem(dt) {
+  for (const b of bulletQ(world).slice()) { // slice: removeEntity mexe no array da query
+    Bullet.life[b] -= dt;
+    const x = Position.x[b], y = Position.y[b];
+    if (Bullet.life[b] <= 0 || !visible(x, y)) { removeEntity(world, b); continue; }
+    for (const e of nearby(x, y)) {
+      if (e === Bullet.last[b] || Health.hp[e] <= 0 || dist(e, b) >= Radius.r[e] + BULLET_R) continue;
+      Health.hp[e] -= Bullet.dmg[b]; Enemy.flash[e] = 0.12;
+      Bullet.last[b] = e;
+      if (Bullet.pierce[b]-- === 0) { removeEntity(world, b); break; }
+    }
+  }
+}
+
+function orbitSystem(dt) {
+  if (!hasComponent(world, Orbit, P)) return;
+  Orbit.angle[P] += 3.2 * dt;
+  const blades = bladeQ(world);
+  for (let i = 0; i < blades.length; i++) {
+    const b = blades[i], a = Orbit.angle[P] + i * Math.PI * 2 / blades.length;
+    Position.x[b] = Position.x[P] + Math.cos(a) * Orbit.radius[P];
+    Position.y[b] = Position.y[P] + Math.sin(a) * Orbit.radius[P];
+    Blade.a[b] = a + Math.PI / 2;
+    for (const e of nearby(Position.x[b], Position.y[b])) {
+      if (Enemy.hurt[e] > 0 || dist(e, b) >= Radius.r[e] + BLADE_LEN / 2 || !visible(Position.x[e], Position.y[e])) continue;
+      Health.hp[e] -= Orbit.dmg[P]; Enemy.flash[e] = 0.12;
+      Enemy.hurt[e] = 0.35; // a mesma lâmina não acerta de novo logo em seguida
+    }
+  }
+}
+
+function novaSystem(dt) {
+  if (!hasComponent(world, Nova, P)) return;
+  Nova.timer[P] += dt;
+  if (Nova.timer[P] < 1 / Nova.rate[P]) return;
+  Nova.timer[P] = 0;
+  for (const e of enemyQ(world)) {
+    if (dist(e, P) < Nova.radius[P] + Radius.r[e] && visible(Position.x[e], Position.y[e])) { Health.hp[e] -= Nova.dmg[P]; Enemy.flash[e] = 0.12; }
+  }
+  ring(Nova.radius[P]);
+}
+
+function particleSystem(dt) {
+  const drag = Math.exp(-4 * dt);
+  for (const p of particleQ(world).slice()) {
+    Velocity.x[p] *= drag; Velocity.y[p] *= drag;
+    if ((Particle.life[p] -= dt) <= 0) removeEntity(world, p);
+  }
+}
+
+function ringSystem(dt) {
+  for (const r of ringQ(world).slice()) {
+    Ring.r[r] += 700 * dt;
+    if (Ring.r[r] >= Ring.max[r]) removeEntity(world, r);
+  }
+}
+
+function contactSystem(dt) {
+  for (const e of nearby(Position.x[P], Position.y[P])) {
+    if (dist(e, P) < Radius.r[e] + PLAYER_R) Health.hp[P] -= Enemy.dmg[e] * dt;
+  }
+  if (Health.hp[P] <= 0 && !game.over) {
+    game.over = true;
+    if (game.t > best) localStorage.setItem(BEST_KEY, best = game.t);
+  }
+}
+
+function deathSystem() {
+  for (const e of enemyQ(world).slice()) {
+    if (Health.hp[e] > 0) continue;
+    const x = Position.x[e], y = Position.y[e];
+    if (hasComponent(world, Splits, e)) for (const s of [-1, 1]) spawnEnemy(0, x + s * 12, y + s * 12);
+    spawnGem(x, y, ENEMY_KINDS[Enemy.kind[e]].xp);
+    burst(x, y, ENEMY_KINDS[Enemy.kind[e]].color, 4 + Radius.r[e] / 3);
+    game.kills++;
+    removeEntity(world, e);
+  }
+}
+
+/** Ímã: gema perto voa até o herói. */
+function gemSystem() {
+  for (const g of gemQ(world).slice()) {
+    const dx = Position.x[P] - Position.x[g], dy = Position.y[P] - Position.y[g], d = Math.hypot(dx, dy) || 1;
+    if (d < PLAYER_R + GEM_R) { burst(Position.x[g], Position.y[g], 0x3ce8ff, 2, 120); addXp(Gem.xp[g]); removeEntity(world, g); continue; }
+    const pull = d < Player.magnet[P] ? 450 : 0;
+    Velocity.x[g] = dx / d * pull; Velocity.y[g] = dy / d * pull;
+  }
+}
+
+/** Baú em algum ponto perto do herói: vá até ele e ganhe um upgrade. */
+function chestSystem(dt) {
+  game.chestTimer -= dt;
+  if (!game.chest && game.chestTimer <= 0) {
+    const a = Math.random() * Math.PI * 2, d = CHEST_DIST[0] + Math.random() * (CHEST_DIST[1] - CHEST_DIST[0]);
+    game.chest = { x: Position.x[P] + Math.cos(a) * d, y: Position.y[P] + Math.sin(a) * d };
+  }
+  const c = game.chest;
+  if (c && Math.hypot(c.x - Position.x[P], c.y - Position.y[P]) < PLAYER_R + 22) {
+    burst(c.x, c.y, 0xffc23c, 30, 320); ring(200);
+    game.chest = null; game.chestTimer = CHEST_EVERY; game.pending++;
+    if (!game.choices) game.choices = rollChoices();
+  }
+}
+
+// ============================================================================
+// RENDER: Three.js + pós-processamento ASCII. O chão é o plano xy (y da tela invertido),
+// "para cima" é z, e a câmera ortográfica olha o herói inclinada. 1 unidade = 1 px.
+// ============================================================================
+function makeAsciiPass(renderer) {
+  const G = 32;
+  const cv = document.createElement('canvas');
+  cv.width = G * ASCII_RAMP.length; cv.height = G;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${G * 0.9}px ui-monospace, Consolas, monospace`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  [...ASCII_RAMP].forEach((c, i) => ctx.fillText(c, i * G + G / 2, G / 2));
+  const target = new THREE.WebGLRenderTarget(1, 1);
+  const uniforms = {
+    tScene: { value: target.texture }, tGlyphs: { value: new THREE.CanvasTexture(cv) },
+    resolution: { value: new THREE.Vector2() }, cell: { value: 1 }, count: { value: ASCII_RAMP.length },
+  };
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }`,
+    fragmentShader: `
+      uniform sampler2D tScene, tGlyphs; uniform vec2 resolution; uniform float cell, count;
+      varying vec2 vUv;
+      void main() {
+        vec2 px = vUv * resolution;
+        vec3 col = texture2D(tScene, (floor(px / cell) + 0.5) * cell / resolution).rgb;
+        col = pow(col, vec3(1.0 / 2.2));
+        float b = max(col.r, max(col.g, col.b));
+        float idx = floor(clamp((b - 0.15) / 0.85, 0.0, 0.999) * count);
+        vec2 inCell = fract(px / cell);
+        float g = texture2D(tGlyphs, vec2((idx + inCell.x) / count, inCell.y)).r;
+        gl_FragColor = vec4(col / max(b, 1e-3) * g, 1.0);
+      }`,
+  }));
+  const quadScene = new THREE.Scene().add(quad), quadCam = new THREE.Camera();
+  const resize = () => {
+    const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+    target.setSize(size.x, size.y);
+    uniforms.resolution.value.copy(size);
+    uniforms.cell.value = Math.round(ASCII_CELL * renderer.getPixelRatio());
+  };
+  resize();
+  return {
+    resize,
+    render(scene, camera) {
+      renderer.setRenderTarget(target); renderer.render(scene, camera);
+      renderer.setRenderTarget(null); renderer.render(quadScene, quadCam);
+    },
+  };
+}
+
+function paintGeo(geo, hex) {
+  const c = new THREE.Color(hex), arr = new Float32Array(geo.attributes.position.count * 3);
+  for (let i = 0; i < arr.length; i += 3) c.toArray(arr, i);
+  geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+  if (geo.attributes.uv) geo.deleteAttribute('uv');
+  return geo.index ? geo : geo.setIndex([...Array(geo.attributes.position.count).keys()]);
+}
+function mergeParts(parts) {
+  const merged = new THREE.BufferGeometry();
+  for (const name of ['position', 'normal', 'color']) {
+    merged.setAttribute(name, new THREE.BufferAttribute(new Float32Array(parts.flatMap((p) => [...p.attributes[name].array])), 3));
+  }
+  let offset = 0;
+  merged.setIndex(parts.flatMap((p) => { const idx = [...p.index.array].map((v) => v + offset); offset += p.attributes.position.count; return idx; }));
+  return merged;
+}
+/** Herói: cápsula em pânico (branco × cor do material). Olhos arregalados e boca aberta. */
+function makeHeroGeometry(height) {
+  const r = height * 0.27, len = height - 2 * r;
+  const eye = (side) => [
+    paintGeo(new THREE.SphereGeometry(r * 0.28, 10, 8).scale(1, 1.2, 0.5).translate(side * r * 0.4, r * 0.6, r * 0.8), 0xffffff),
+    paintGeo(new THREE.SphereGeometry(r * 0.13, 8, 6).translate(side * r * 0.4, r * 0.62, r * 0.98), 0x000000),
+  ];
+  return mergeParts([
+    paintGeo(new THREE.CapsuleGeometry(r, len, 4, 12), 0xffffff),
+    ...eye(-1), ...eye(1),
+    paintGeo(new THREE.SphereGeometry(r * 0.32, 8, 6).scale(1, 1.4, 0.5).translate(0, -r * 0.25, r * 0.9), 0x000000),
+  ]);
+}
+/** Inimigo visto de cima, olhando para +x, raio 1 (escala pela instância). `step` = pose das patas (−1 ou 1). */
+function makeBugGeometry(r, step) {
+  const W = 0xffffff, D = 0x220008;
+  const parts = [
+    paintGeo(new THREE.SphereGeometry(r, 12, 8).scale(1, 0.75, 0.5), W),
+    paintGeo(new THREE.SphereGeometry(r * 0.7, 10, 6).scale(1, 0.6, 0.3).translate(-r * 0.15, 0, r * 0.3), D), // listra no casco
+    paintGeo(new THREE.SphereGeometry(r * 0.45, 10, 6).translate(r * 1.05, 0, 0), W),
+    paintGeo(new THREE.SphereGeometry(r * 0.12, 6, 4).translate(r * 1.25, r * 0.2, r * 0.35), D),
+    paintGeo(new THREE.SphereGeometry(r * 0.12, 6, 4).translate(r * 1.25, -r * 0.2, r * 0.35), D),
+  ];
+  for (const side of [-1, 1]) {
+    for (const k of [-0.5, 0, 0.5]) {
+      const gait = step * 0.45 * (k === 0 ? -1 : 1) * side; // tripé alternado, como inseto de verdade
+      parts.push(paintGeo(new THREE.BoxGeometry(r * 0.14, r * 0.9, r * 0.14).rotateZ(k * side * 0.6 + gait).translate(k * r, side * r * 0.95, 0), W));
+    }
+    parts.push(paintGeo(new THREE.BoxGeometry(r * 0.8, r * 0.08, r * 0.08).rotateZ(side * (0.5 + step * 0.12)).translate(r * 1.6, side * r * 0.35, 0), W));
+  }
+  return mergeParts(parts);
+}
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101418);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x404050, 1.1);
+hemi.position.set(0, 0, 1);
+scene.add(hemi);
+// Sol com sombra: segue o herói (ver o loop). Vem da direita e de perto da câmera, então a sombra cai para trás.
+const SUN_DIR = new THREE.Vector3(0.5, -0.4, 1).normalize().multiplyScalar(600);
+const sun = new THREE.DirectionalLight(0xffffff, 3.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -800, right: 800, top: 800, bottom: -800, near: 1, far: 1500 });
+sun.shadow.bias = -0.0015;
+scene.add(sun, sun.target);
+// Chão: plano que acompanha o herói (cor lisa, então não dá para ver que ele anda junto). Só recebe sombra.
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.MeshLambertMaterial({ color: 0x34402c, depthWrite: false }));
+ground.receiveShadow = true;
+ground.renderOrder = -1; // desenhado primeiro e sem gravar profundidade: nada some "dentro" do chão
+scene.add(ground);
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 3000);
+
+const instanced = (geo, mat, cap) => {
+  const m = new THREE.InstancedMesh(geo, mat, cap);
+  m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  m.frustumCulled = false; m.count = 0; m.castShadow = true;
+  scene.add(m);
+  return m;
+};
+
+// Herói: grupo (posição) → corpo (balanço, inclinação, achatamento; pivô nos pés) → braços e pés.
+const HERO_H = PLAYER_R * 2.4, HERO_HALF = HERO_H / 2, HERO_COLOR = new THREE.Color(0x3d7bff);
+const heroMat = new THREE.MeshLambertMaterial({ vertexColors: true, color: HERO_COLOR });
+const playerMesh = new THREE.Group(), heroUpright = new THREE.Group(), heroBody = new THREE.Group();
+heroUpright.rotation.x = Math.PI / 2; // o modelo é feito em pé no eixo y; no mundo "para cima" é z
+playerMesh.add(heroUpright);
+heroUpright.add(heroBody);
+heroBody.add(new THREE.Mesh(makeHeroGeometry(HERO_H), heroMat).translateY(HERO_HALF));
+const limb = (r, len) => paintGeo(new THREE.CapsuleGeometry(r, len, 3, 8).translate(0, -len / 2 - r, 0), 0xffffff); // pivô na ponta
+const heroArms = [-1, 1].map((side) => {
+  const arm = new THREE.Mesh(limb(2.6, 9), heroMat);
+  arm.position.set(side * HERO_H * 0.25, HERO_HALF - 1, 2);
+  heroBody.add(arm);
+  return arm;
+});
+const heroFeet = [-1, 1].map((side) => {
+  const foot = new THREE.Mesh(paintGeo(new THREE.SphereGeometry(4.5, 8, 6).scale(1.3, 0.7, 1), 0xffffff), heroMat);
+  heroUpright.add(foot); // fora do corpo: os pés ficam no chão enquanto o corpo balança
+  return foot;
+});
+playerMesh.traverse((o) => { o.castShadow = true; });
+scene.add(playerMesh);
+
+const enemyMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+const enemyMeshes = [-1, 1].map((step) => instanced(makeBugGeometry(1, step), enemyMat, MAX_ENEMIES + 100));
+for (const m of enemyMeshes) m.setColorAt(0, new THREE.Color()); // cria o buffer de cor por instância
+const bulletMesh = instanced(new THREE.SphereGeometry(BULLET_R, 8, 6).scale(1.8, 0.7, 0.7), new THREE.MeshBasicMaterial({ color: 0xffd23c }), MAX_BULLETS + 50);
+const gemMesh    = instanced(new THREE.OctahedronGeometry(GEM_R).scale(0.8, 0.8, 1.2), new THREE.MeshLambertMaterial({ color: 0x3ce8ff }), MAX_GEMS + 50);
+const bladeMesh  = instanced(new THREE.OctahedronGeometry(1).scale(BLADE_LEN / 2, 6, 4), new THREE.MeshLambertMaterial({ color: 0xffffff }), 32);
+const ringMesh   = instanced(new THREE.RingGeometry(0.85, 1, 48), new THREE.MeshBasicMaterial({ color: 0x3ce8ff }), 16);
+ringMesh.castShadow = false; // onda rente ao chão
+const particleMesh = instanced(new THREE.BoxGeometry(6, 6, 6), new THREE.MeshBasicMaterial(), MAX_PARTICLES + 50);
+particleMesh.setColorAt(0, new THREE.Color());
+
+// Baú: base + tampa (que chacoalha) + fecho.
+const chestMesh = new THREE.Group(), chestLid = new THREE.Group();
+const gold = new THREE.MeshLambertMaterial({ color: 0xffc23c }), darkGold = new THREE.MeshLambertMaterial({ color: 0xb07818 });
+chestMesh.add(new THREE.Mesh(new THREE.BoxGeometry(34, 18, 24), gold).translateY(-4));
+chestLid.position.set(0, 5, -12);                                     // dobradiça atrás
+chestLid.add(new THREE.Mesh(new THREE.BoxGeometry(36, 9, 26), darkGold).translateY(4).translateZ(12));
+chestMesh.add(chestLid);
+chestMesh.add(new THREE.Mesh(new THREE.BoxGeometry(6, 8, 4), new THREE.MeshBasicMaterial({ color: 0xffffff })).translateY(2).translateZ(13));
+chestMesh.traverse((o) => { o.castShadow = true; });
+scene.add(chestMesh);
+
+const enemyColors = ENEMY_KINDS.map((k) => new THREE.Color(k.color));
+const WHITE = new THREE.Color(0xffffff), HURT = new THREE.Color(0xff4040), tmpColor = new THREE.Color();
+
+/** Matriz de instância: posição no chão (y invertido), altura z, giro em volta do eixo vertical e escala. */
+function setInst(mesh, i, x, y, a, s, z = 0) {
+  const m = mesh.instanceMatrix.array, o = i * 16, c = Math.cos(a) * s, sn = -Math.sin(a) * s;
+  m[o] = c; m[o + 1] = sn; m[o + 2] = 0; m[o + 3] = 0;
+  m[o + 4] = -sn; m[o + 5] = c; m[o + 6] = 0; m[o + 7] = 0;
+  m[o + 8] = 0; m[o + 9] = 0; m[o + 10] = s; m[o + 11] = 0;
+  m[o + 12] = x; m[o + 13] = -y; m[o + 14] = z; m[o + 15] = 1;
+}
+
+/** Estado só da animação (não é jogo): velocidade do herói, piscar de dano, tremor da câmera. */
+const anim = { t: 0, x: 0, y: 0, vx: 0, vy: 0, hp: PLAYER_HP, hurt: 0, shake: 0, walk: 0, fall: 0 };
+function animateHero(x, y, hp, over, dt, t) {
+  if (dt > 0) {
+    const k = 1 - Math.exp(-12 * dt); // suaviza a velocidade medida
+    anim.vx += ((x - anim.x) / dt - anim.vx) * k; anim.vy += ((y - anim.y) / dt - anim.vy) * k;
+  }
+  anim.x = x; anim.y = y;
+  if (hp < anim.hp - 0.01) { anim.hurt = 0.15; anim.shake = Math.min(anim.shake + 0.5, 1); }
+  anim.hp = hp;
+  anim.hurt = Math.max(0, anim.hurt - dt); anim.shake = Math.max(0, anim.shake - dt * 3);
+
+  const speed = Math.hypot(anim.vx, anim.vy), moving = Math.min(speed / 150, 1);
+  // Caminhada gingada: um ciclo = dois passos. sin > 0 → pé esquerdo no ar, peso no direito.
+  anim.walk += dt * speed * 0.05;
+  const step = Math.sin(anim.walk), lift = Math.abs(step);
+  playerMesh.position.set(x, -y, 0);
+  heroBody.position.y = lift * 2.5 * moving;                   // sobe um pouco no meio do passo
+  const stretch = 1 + (lift * 0.05 * moving) + Math.sin(t * 3) * 0.025 * (1 - moving); // estica no passo, respira parado
+  heroBody.scale.set(1 / Math.sqrt(stretch), stretch, 1);
+  anim.fall += ((over ? Math.PI / 2 : 0) - anim.fall) * Math.min(1, dt * 6); // tomba no fim
+  heroBody.rotation.z = (-step * 0.12) * moving - anim.fall;                 // ginga sobre o pé de apoio
+  heroUpright.rotation.y = Math.max(-1, Math.min(1, anim.vx / 230)) * 0.7;      // vira para o lado em que anda
+  for (const [i, arm] of heroArms.entries()) {
+    const side = i ? 1 : -1;
+    const panic = 2.4 + Math.sin(t * 14 + i * 2) * 0.6;                     // parado: braços para cima, em pânico
+    const swing = 1.1 + side * step * 0.7;                                   // andando: balançam ao contrário dos pés
+    arm.rotation.z = side * (panic + (swing - panic) * moving);
+  }
+  for (const [i, foot] of heroFeet.entries()) {
+    const side = i ? 1 : -1;
+    foot.position.y = 1 + Math.max(0, -side * step) * 5 * moving;
+    foot.visible = anim.fall < 0.3;
+  }
+  heroMat.color.copy(HERO_COLOR).lerp(anim.hurt > 0 ? HURT : HERO_COLOR, 0.8);
+}
+
+/** Preenche um InstancedMesh com as entidades de uma query; `place(e, i)` posiciona a instância i. */
+function drawQuery(mesh, query, place) {
+  let i = 0;
+  for (const e of query(world)) {
+    if (i >= mesh.instanceMatrix.count) break;
+    place(e, i++);
+  }
+  mesh.count = i;
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+}
+
+/** Sistema de desenho: lê os componentes e posiciona os modelos. Não muda nada do jogo. */
+function renderSystem(tSec) {
+  const dt = Math.min(tSec - anim.t, 0.1); anim.t = tSec;
+  animateHero(Position.x[P], Position.y[P], Health.hp[P], game.over, dt, tSec);
+
+  // Inimigos: duas malhas, uma para cada pose das patas; cada um com a própria fase de animação.
+  const used = [0, 0];
+  for (const e of enemyQ(world)) {
+    const kind = Enemy.kind[e], K = ENEMY_KINDS[kind];
+    const cyc = tSec * (4 + K.speed / 12) + e * 0.39;                          // os rápidos pisam mais rápido
+    const pose = Math.sin(cyc) > 0 ? 1 : 0, mesh = enemyMeshes[pose], i = used[pose];
+    if (i >= mesh.instanceMatrix.count) continue;
+    const facing = Math.atan2(Velocity.y[e], Velocity.x[e]) + Math.sin(cyc * 0.5) * 0.12;
+    setInst(mesh, i, Position.x[e], Position.y[e], facing, K.r * (1 + Math.sin(cyc * 2) * 0.04), K.r * 0.4);
+    mesh.setColorAt(i, Enemy.flash[e] > 0 ? WHITE : enemyColors[kind]);       // pisca branco ao levar dano
+    used[pose]++;
+  }
+  enemyMeshes.forEach((m, pose) => {
+    m.count = used[pose]; m.instanceMatrix.needsUpdate = true; m.instanceColor.needsUpdate = true;
+  });
+
+  drawQuery(bulletMesh, bulletQ, (b, i) =>
+    setInst(bulletMesh, i, Position.x[b], Position.y[b], Math.atan2(Velocity.y[b], Velocity.x[b]), 1, 14));
+  drawQuery(gemMesh, gemQ, (g, i) => {
+    const x = Position.x[g];
+    setInst(gemMesh, i, x, Position.y[g], tSec * 2 + x, 1 + Math.sin(tSec * 6 + x) * 0.12, 9 + Math.sin(tSec * 4 + x * 0.1) * 3);
+  });
+  drawQuery(bladeMesh, bladeQ, (b, i) => setInst(bladeMesh, i, Position.x[b], Position.y[b], Blade.a[b], 1, 14));
+  drawQuery(ringMesh, ringQ, (r, i) => setInst(ringMesh, i, Position.x[r], Position.y[r], 0, Ring.r[r], 1));
+  drawQuery(particleMesh, particleQ, (p, i) => {                               // encolhe conforme some
+    setInst(particleMesh, i, Position.x[p], Position.y[p], tSec * 12 + i, Particle.life[p] / Particle.max[p], 10);
+    particleMesh.setColorAt(i, tmpColor.setHex(Particle.color[p]));
+  });
+
+  const chest = game.chest;
+  chestMesh.visible = !!chest;
+  if (chest) {
+    chestMesh.position.set(chest.x, -chest.y, 13 + Math.sin(tSec * 3) * 4);
+    chestMesh.rotation.set(Math.PI / 2, Math.sin(tSec * 1.5) * 0.5, 0);      // em pé no chão, girando em volta do eixo vertical
+    chestMesh.scale.setScalar(1 + Math.sin(tSec * 6) * 0.05);
+    const rattle = tSec % 1.6 < 0.3;                                          // a tampa chacoalha de vez em quando
+    chestLid.rotation.x = rattle ? -0.25 - Math.abs(Math.sin(tSec * 40)) * 0.3 : 0;
+  }
+}
+
+// ============================================================================
+// CENÁRIO (modelos): um InstancedMesh por tipo de objeto; renderScenery desenha os
+// pedaços que aparecem na tela (o sorteio fica em MUNDO PROCEDURAL).
+// ============================================================================
+const part = (geo, hex) => paintGeo(geo, hex);
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+/** Aglomerado de folhas: icosaedro deformado (igual nos vértices repetidos, sem rachar), faces planas e tom variando por face. */
+function leafBlob(size, x, y, z, hex, rnd) {
+  const g = new THREE.IcosahedronGeometry(size, 1), p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
+    const k = 1 + 0.2 * Math.sin(vx * 0.9 + vy * 1.7) * Math.cos(vz * 1.3 - vx * 0.5);
+    p.setXYZ(i, vx * k, vy * k * 0.85, vz * k);
+  }
+  g.translate(x, y, z);
+  g.computeVertexNormals();
+  const out = paintGeo(g, hex), c = out.attributes.color;
+  for (let i = 0; i < c.count; i += 3) {
+    const f = 0.8 + rnd() * 0.35;
+    for (let j = i; j < i + 3; j++) c.setXYZ(j, c.getX(j) * f, c.getY(j) * f, c.getZ(j) * f);
+  }
+  return out;
+}
+/** Árvore: tronco que afina, raízes, galhos e copa de vários aglomerados (mais clara em cima). */
+function makeTreeParts(seed) {
+  const rnd = chunkRng(seed, 99), H = 44 + rnd() * 12, BARK = 0x5b3d22, parts = [];
+  parts.push(part(new THREE.CylinderGeometry(3.5, 7, H, 9).translate(0, H / 2, 0), BARK));
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + rnd() * 0.5;
+    parts.push(part(new THREE.ConeGeometry(2.6, 13, 5).rotateZ(-(Math.PI / 2 + 0.3)).translate(5, 3, 0).rotateY(a), BARK));
+  }
+  for (let i = 0; i < 4; i++) {
+    const len = 16 + rnd() * 10;
+    parts.push(part(new THREE.CylinderGeometry(1.2, 2.4, len, 5).translate(0, len / 2, 0)
+      .rotateZ(0.7 + rnd() * 0.4).rotateY(rnd() * Math.PI * 2).translate(0, H * (0.6 + rnd() * 0.3), 0), BARK));
+  }
+  const dark = new THREE.Color(0x24552a), light = new THREE.Color(0x5aa844);
+  const blobs = 10 + Math.floor(rnd() * 4);
+  for (let i = 0; i < blobs; i++) {
+    const a = rnd() * Math.PI * 2, r = 6 + rnd() * 20, h = H + 2 + rnd() * 28 - r * 0.35;
+    const hex = dark.clone().lerp(light, Math.max(0, Math.min(1, (h - H) / 30))).getHex();
+    parts.push(leafBlob(10 + rnd() * 7, Math.cos(a) * r, h, Math.sin(a) * r, hex, rnd));
+  }
+  parts.push(leafBlob(16, 0, H + 18, 0, 0x3f8a3a, rnd));
+  return parts;
+}
+const SCENERY = { // modelos feitos em pé no eixo y, base em y = 0; viram em pé no chão (z) ao montar
+  tree0: makeTreeParts(1), tree1: makeTreeParts(2), tree2: makeTreeParts(3),
+  pine: [
+    part(box(10, 34, 10).translate(0, 17, 0), 0x6b4a2b),
+    part(new THREE.ConeGeometry(30, 40, 8).translate(0, 48, 0), 0x245f2c),
+    part(new THREE.ConeGeometry(24, 34, 8).translate(0, 70, 0), 0x2f7d3a),
+    part(new THREE.ConeGeometry(16, 26, 8).translate(0, 88, 0), 0x3a9446),
+  ],
+  deadTree: [
+    part(box(8, 52, 8).translate(0, 26, 0), 0x5a5048),
+    part(box(5, 26, 5).rotateZ(0.8).translate(-11, 46, 0), 0x5a5048),
+    part(box(5, 22, 5).rotateZ(-0.7).translate(10, 38, 0), 0x5a5048),
+    part(box(4, 14, 4).rotateZ(-0.3).translate(5, 58, 0), 0x5a5048),
+  ],
+  bush: [
+    part(new THREE.SphereGeometry(12, 8, 6).translate(-10, 8, 0), 0x2f7d3a),
+    part(new THREE.SphereGeometry(10, 8, 6).translate(9, 8, 0), 0x286b31),
+    part(new THREE.SphereGeometry(10, 8, 6).translate(0, 16, 2), 0x3a9446),
+  ],
+  grass: [-1, 0, 1].map((k) => part(new THREE.ConeGeometry(2, 12, 4).rotateZ(k * -0.35).translate(k * 4, 5, 0), 0x4c9a4c)),
+  column: [
+    part(box(26, 7, 22).translate(0, 3, 0), 0x8a857c),
+    part(new THREE.CylinderGeometry(9, 10, 64, 10).translate(0, 38, 0), 0x9a9a92),
+    part(box(26, 7, 22).translate(0, 73, 0), 0x8a857c),
+  ],
+  brokenColumn: [
+    part(box(26, 7, 22).translate(0, 3, 0), 0x8a857c),
+    part(new THREE.CylinderGeometry(9, 10, 26, 10).translate(0, 19, 0), 0x9a9a92),
+    part(box(16, 10, 12).rotateZ(0.5).translate(24, 5, 0), 0x8a857c),      // pedaço caído
+  ],
+  wall: [
+    part(box(70, 30, 14).translate(0, 15, 0), 0x8a857c),
+    part(box(30, 18, 14).translate(-20, 39, 0), 0x9a9a92),
+    part(box(12, 10, 14).translate(12, 35, 0), 0x7a756c),
+  ],
+  tomb: [
+    part(new THREE.SphereGeometry(14, 8, 4).scale(1.4, 0.3, 1).translate(0, 0, 8), 0x4a3a2a), // monte de terra
+    part(box(22, 24, 8).translate(0, 12, 0), 0xa0a0a8),
+    part(new THREE.CylinderGeometry(11, 11, 8, 12).rotateX(Math.PI / 2).translate(0, 24, 0), 0xa0a0a8),
+  ],
+  cross: [
+    part(new THREE.SphereGeometry(14, 8, 4).scale(1.4, 0.3, 1).translate(0, 0, 8), 0x4a3a2a),
+    part(box(6, 38, 6).translate(0, 19, 0), 0xb0b0b8),
+    part(box(22, 6, 6).translate(0, 28, 0), 0xb0b0b8),
+  ],
+};
+const sceneryMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+const sceneryMeshes = {};
+for (const [name, parts] of Object.entries(SCENERY)) {
+  const m = instanced(mergeParts(parts).rotateX(Math.PI / 2), sceneryMat, name === 'grass' ? 800 : 300);
+  m.setColorAt(0, new THREE.Color());
+  sceneryMeshes[name] = m;
+}
+
+const sceneryCount = {}, shade = new THREE.Color();
+function renderScenery(rect) {
+  for (const k in sceneryMeshes) sceneryCount[k] = 0;
+  const put = (name, x, y, a, s) => {
+    const m = sceneryMeshes[name], i = sceneryCount[name];
+    if (i >= m.instanceMatrix.count) return;
+    setInst(m, i, x, y, a, s);
+    const g = 0.75 + Math.abs(Math.floor(x * 7 + y * 13) % 25) / 100;   // variação de tom fixa por objeto
+    m.setColorAt(i, shade.setRGB(g, g, g));
+    sceneryCount[name]++;
+  };
+  const M = 120; // margem: objetos altos de pedaços vizinhos ainda aparecem
+  for (let cy = Math.floor((rect.y - M) / CHUNK); cy <= Math.floor((rect.y + rect.h + M) / CHUNK); cy++) {
+    for (let cx = Math.floor((rect.x - M) / CHUNK); cx <= Math.floor((rect.x + rect.w + M) / CHUNK); cx++) chunkProps(cx, cy, put);
+  }
+  for (const [k, m] of Object.entries(sceneryMeshes)) {
+    m.count = sceneryCount[k]; m.instanceMatrix.needsUpdate = true; m.instanceColor.needsUpdate = true;
+  }
+}
+
+const ascii = makeAsciiPass(renderer);
+function fitRenderer() {
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(innerWidth, innerHeight);
+  ascii.resize();
+}
+addEventListener('resize', fitRenderer);
+
+// ============================================================================
+// CONTROLES: WASD/setas andam, 1/2/3 escolhem upgrade, R reinicia.
+// ============================================================================
+const keys = new Set();
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'r') { location.reload(); return; }
+  if (k === '1' || k === '2' || k === '3') return pick(+k - 1);
+  keys.add(k);
+});
+addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());
+function moveDir() {
+  const d = {
+    x: (keys.has('d') || keys.has('arrowright')) - (keys.has('a') || keys.has('arrowleft')),
+    y: (keys.has('s') || keys.has('arrowdown')) - (keys.has('w') || keys.has('arrowup')),
+  };
+  const len = Math.hypot(d.x, d.y);
+  return len > 1 ? { x: d.x / len, y: d.y / len } : d;
+}
+
+// ============================================================================
+// HUD / OVERLAY / MINIMAPA / CÂMERA
+// ============================================================================
+const hud = document.getElementById('hud');
+const overlay = document.getElementById('overlay');
+const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, '0')}`;
+const bar = (v, max, n = 12) => { const k = Math.max(0, Math.min(n, Math.round(v / max * n))); return '█'.repeat(k) + '░'.repeat(n - k); };
+
+let overlayKey = '';
+function updateOverlay() {
+  const key = JSON.stringify([game.started, game.over, game.choices]);
+  if (key === overlayKey) return;
+  overlayKey = key;
+  overlay.style.display = 'block';
+  if (!game.started) {
+    overlay.innerHTML = '<b>CÁPSULA EM PÂNICO</b>\nWASD / setas para andar.\n' +
+      'O herói atira sozinho no inimigo mais perto da tela.\nJunte as gemas para subir de nível e\n' +
+      'pegue os baús (amarelo no minimapa).\n\nAnde para começar.';
+  } else if (game.over) {
+    overlay.innerHTML = `<b>FIM</b>\nSobreviveu ${fmt(game.t)} · ${game.kills} abates · nível ${game.level}\nrecorde ${fmt(best)}\n\nR = jogar de novo`;
+  } else if (game.choices) {
+    overlay.innerHTML = '<b>UPGRADE!</b> escolha (1/2/3 ou clique):';
+    game.choices.forEach((id, i) => {
+      const b = document.createElement('button');
+      b.textContent = `${i + 1}) ${UPGRADES[id].label}`;
+      b.onclick = () => pick(i);
+      overlay.append(b);
+    });
+  } else overlay.style.display = 'none';
+}
+
+function updateHud() {
+  const weapons = [`tiro ×${Gun.count[P]} (dano ${Gun.dmg[P].toFixed(0)})`];
+  if (hasComponent(world, Orbit, P)) weapons.push(`lâminas ${Orbit.count[P]}`);
+  if (hasComponent(world, Nova, P)) weapons.push(`pulso ${Nova.dmg[P].toFixed(0)}`);
+  const text =
+    `vida ${bar(Health.hp[P], Health.max[P])} ${Math.max(0, Health.hp[P]).toFixed(0)}/${Health.max[P]}\n` +
+    `nv ${game.level}  ${bar(game.xp, XP_NEED(game.level))}  ${fmt(game.t)} · ${game.kills} abates · recorde ${fmt(best)}\n` +
+    `armas: ${weapons.join(' · ')}\n` +
+    (game.chest ? 'baú no mapa (amarelo no minimapa): vá até ele!\n' : '') +
+    'R = reiniciar';
+  if (hud.textContent !== text) hud.textContent = text;
+}
+
+const mini = document.getElementById('minimap');
+const miniCtx = mini.getContext('2d');
+const MINI_RANGE = 1500, MINI_SCALE = 90 / MINI_RANGE; // px do mundo em volta do herói
+mini.width = mini.height = 188;
+function drawMinimap() {
+  const px = Position.x[P], py = Position.y[P];
+  const clamp = (d) => Math.max(-MINI_RANGE, Math.min(MINI_RANGE, d));
+  const dot = (x, y, r, color) => { miniCtx.fillStyle = color; miniCtx.fillRect(clamp(x - px) - r, clamp(y - py) - r, r * 2, r * 2); };
+  miniCtx.clearRect(0, 0, mini.width, mini.height);
+  miniCtx.save();
+  miniCtx.translate(mini.width / 2, mini.height / 2);
+  miniCtx.scale(MINI_SCALE, MINI_SCALE);
+  miniCtx.lineWidth = 1 / MINI_SCALE;
+  miniCtx.strokeStyle = '#7fb2ff';
+  miniCtx.strokeRect(screenRect.x - px, screenRect.y - py, screenRect.w, screenRect.h);
+  for (const e of enemyQ(world)) dot(Position.x[e], Position.y[e], 12, '#ff3d6e');
+  dot(px, py, 30, '#7fb2ff');
+  if (game.chest) dot(game.chest.x, game.chest.y, 40, '#ffc23c'); // longe: fica preso na borda, apontando
+  miniCtx.restore();
+}
+
+/** Câmera inclinada olhando o herói; sol e chão vão junto. */
+function updateCamera() {
+  // Com a câmera inclinada, a altura da tela cobre mais chão (vh / cos).
+  const vw = innerWidth / ZOOM, vh = innerHeight / ZOOM, groundH = vh / Math.cos(TILT);
+  screenRect = { x: Position.x[P] - vw / 2, y: Position.y[P] - groundH / 2, w: vw, h: groundH };
+  const shake = () => (Math.random() - 0.5) * 8 * anim.shake;               // tremor ao levar dano
+  const tx = Position.x[P] + shake(), ty = -Position.y[P] + shake();
+  camera.left = -vw / 2; camera.right = vw / 2; camera.top = vh / 2; camera.bottom = -vh / 2;
+  camera.position.set(tx, ty - CAM_DIST * Math.sin(TILT), CAM_DIST * Math.cos(TILT));
+  camera.lookAt(tx, ty, 0);
+  camera.updateProjectionMatrix();
+  ground.position.set(tx, ty, 0);
+  sun.target.position.set(tx, ty, 0);
+  sun.position.set(tx + SUN_DIR.x, ty + SUN_DIR.y, SUN_DIR.z);
+}
+
+// ============================================================================
+// LOOP PRINCIPAL
+// ============================================================================
+newGame(0, 0);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 20); // limita o passo: aba parada não faz o jogo "pular"
+  last = now;
+  if (renderer.getPixelRatio() !== devicePixelRatio) fitRenderer();
+
+  const dir = moveDir();
+  if (!game.started && (dir.x || dir.y)) game.started = true;
+  if (game.started && !game.over && !game.choices) {
+    game.t += dt;
+    playerSystem(dt, dir);
+    spawnSystem(dt);
+    seekSystem(dt);
+    moveSystem(dt);
+    buildGrid();
+    separationSystem();
+    sceneryCollisionSystem(dt);
+    gunSystem(dt);
+    bulletSystem(dt);
+    orbitSystem(dt);
+    novaSystem(dt);
+    ringSystem(dt);
+    particleSystem(dt);
+    contactSystem(dt);
+    deathSystem();
+    gemSystem();
+    chestSystem(dt);
+  }
+
+  renderSystem(now / 1000);
+  updateCamera();
+  renderScenery(screenRect);
+  ascii.render(scene, camera);
+  updateOverlay();
+  updateHud();
+  drawMinimap();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
